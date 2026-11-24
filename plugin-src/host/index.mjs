@@ -27,7 +27,7 @@ export const inject = ['connection', 'typertGateway'];
 
 // Keep in sync with package.json version — logged to debug.log for deployment forensics.
 // (smoke-settings.mjs asserts PLUGIN_VERSION === package.json version.)
-export const PLUGIN_VERSION = '0.3.0';
+export const PLUGIN_VERSION = '0.3.1';
 
 const HELP = [
   'dsh-im-notify · 任务完成通知 + 轻量遥控',
@@ -37,6 +37,7 @@ const HELP = [
   '/watchall — 所有未关注会话完成后都推送到本聊天（/watchall off 关闭）',
   '/watchlist — 查看本聊天关注的会话',
   '/unwatch <会话ID或序号> — 取消关注',
+  '/unwatchall — 一键清空：取消本聊天全部关注并关闭全量推送',
   '/sessions — 列出最近会话（配合 /watch、/use 序号）',
   '',
   '【会话遥控】',
@@ -474,6 +475,17 @@ export function apply(ctx, config = {}) {
           } else {
             await feishu.replyText(inbound.messageId, hits.length === 0 ? '没有匹配的关注项。' : `匹配到 ${hits.length} 个，请提供更长前缀。`);
           }
+          return;
+        }
+
+        case '/unwatchall': {
+          const dropped = state.clearWatchesIn(inbound.chatId);
+          const allHere = state.watchAll && state.watchAll.chatId === inbound.chatId;
+          if (allHere) state.setWatchAll(null);
+          const hadAny = dropped > 0 || allHere;
+          await feishu.replyText(inbound.messageId, hadAny
+            ? `✅ 已清空：取消 ${dropped} 个关注${allHere ? '，关闭全量推送' : ''}。本聊天不再收到任何完成推送（引用回程映射保留）。`
+            : '本聊天当前没有开启任何关注或全量推送。');
           return;
         }
 

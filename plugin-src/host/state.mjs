@@ -167,6 +167,14 @@ export class StateStore {
     return this.watches.length < before;
   }
 
+  /** Clear every watch bound to one chat. Returns how many were dropped. */
+  clearWatchesIn(chatId) {
+    const before = this.watches.length;
+    this.watches = this.watches.filter((watch) => watch.chatId !== chatId);
+    this.save();
+    return before - this.watches.length;
+  }
+
   updateWatch(sessionId, patch) {
     for (const watch of this.watches) {
       if (watch.sessionId === sessionId) Object.assign(watch, patch);

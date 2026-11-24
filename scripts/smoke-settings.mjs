@@ -291,6 +291,18 @@ check('activeSessions + workspaceChoices survive reload',
     && reloaded.getWorkspaceChoice('chat_1')?.workspaceId === 'ws_default',
   `active=${JSON.stringify(reloaded.getActiveSession('chat_1'))}`);
 
+// --- v0.3.1: clearWatchesIn drops only that chat's watches ---
+store.setWatchAll({ chatId: 'chat_2', replyToMessageId: 'm1', startedAt: '2026-11-24T00:00:00Z' });
+store.addWatch({ chatId: 'chat_2', sessionId: 'session-x', title: null, chatTitle: null, lastSeq: 0, watchStartedAt: '2026-11-24T00:00:00Z', replyToMessageId: 'm2' });
+store.addWatch({ chatId: 'chat_2', sessionId: 'session-y', title: null, chatTitle: null, lastSeq: 0, watchStartedAt: '2026-11-24T00:01:00Z', replyToMessageId: 'm3' });
+store.addWatch({ chatId: 'chat_3', sessionId: 'session-z', title: null, chatTitle: null, lastSeq: 0, watchStartedAt: '2026-11-24T00:02:00Z', replyToMessageId: 'm4' });
+const dropped = store.clearWatchesIn('chat_2');
+check('clearWatchesIn: drops only the calling chat, keeps others + watchAll',
+  dropped === 2 && store.watches.length === 1 && store.watches[0].chatId === 'chat_3' && store.watchAll?.chatId === 'chat_2',
+  `dropped=${dropped} left=${JSON.stringify(store.watches.map((w) => w.chatId))}`);
+store.setWatchAll(null);
+store.clearWatchesIn('chat_3');
+
 const failed = results.filter((item) => !item.ok);
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
 process.exit(failed.length === 0 ? 0 : 1);
