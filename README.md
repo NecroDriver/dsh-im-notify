@@ -77,14 +77,20 @@ ni "$env:USERPROFILE\.dsh\integrations\dsh-im-notify" -Force -Type Directory
 }
 '@ | Set-Content "$env:USERPROFILE\.dsh\integrations\dsh-im-notify\config.json"
 
-npm run dev:link     # junction 进 profile node_modules + 注册 dsh.profile.bundles
+# 挂进 DSH（官方路径，一次性）：
+#   GUI：设置 → 插件 → 添加本地插件，选择本目录的绝对路径
+#   或让 Agent 执行 plugin_manager install_bundle，target = 本目录绝对路径
+#   它会把本目录以 link: 写进 profile 的 package.json/lockfile，并注册 dsh.profile.bundles
 ```
 
 然后**重启 DSH Host**（或在插件管理中停用/启用 dsh-im-notify）。日志出现
 `[dsh-im-notify] started — feishu long connection ready` 即成功。
 
-> 手动安装等价步骤：把本目录链接/复制到 `<profile>/node_modules/dsh-im-notify`，
-> 并在 `<profile>/package.json` 的 `dsh.profile.bundles` 数组加入 `"dsh-im-notify"`。
+> ⚠️ **不要**手工建 junction / 手改 profile 的 `package.json`（旧版 `scripts/dev-link.mjs` 的做法）。
+> profile 清单里若仍是 `github:…` 或 `npm` 规格而磁盘上是 junction，市场里**任何**插件的安装/更新都会在
+> profile 目录触发 `pnpm`，pnpm 试图把 `dsh-im-notify_tmp_*` 改名覆盖 junction → Windows 拒绝
+> （`ERR_PNPM_EPERM`）→ 整批操作中止，其它插件更新一起失败，被更新的插件还可能被删掉没装回来。
+> 用 `install_bundle` 挂载后市场会把它识别为本地链接：不再显示「更新」按钮，也不会再去碰这个目录。
 
 ## 配置
 
@@ -110,7 +116,8 @@ npm run dev:link     # junction 进 profile node_modules + 注册 dsh.profile.bu
 
 ```bash
 npm run build                 # esbuild bundle → lib/index.js + lib/client.js
-node scripts/dev-link.mjs     # 链接进 profile（DSH_PROFILE_DIR 可覆盖）
+# 首次：用 install_bundle（设置 → 插件 → 添加本地插件）把本目录以 link: 挂进 profile，见「安装」
+# 之后更新 = git pull → npm run build → 重启 Host；junction 直接指向本目录，不走市场更新
 npm run smoke:settings        # 设置面板 RPC 冒烟（无需 DSH/网络）
 npm run smoke:pending         # 决断通知生命周期冒烟（提问→回答/关闭，审批→决定，重启补偿）
 node scripts/probe-session-ask.mjs <session.v4.jsonl.zstd>  # 真实会话记录里 ask_user_question 的 tool/call 长什么样（arguments 类型/内容）
