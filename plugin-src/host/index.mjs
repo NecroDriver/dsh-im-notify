@@ -5,8 +5,11 @@
 //     filter turn/end for watched sessions → completion card → Feishu
 //     card message_id → {sessionId} mapping → quote-reply routes back via
 //     gateway('session','prompt') { mode:'queue'|'steer' }.
+//   决断通知 (watch-engine.mjs): tool/call ask_user_question / approval/asked
+//     push a 待回答/待授权 card at once; the matching tool/result /
+//     approval/decided PATCHes that card into its resolved state.
 //
-// Commands (chat): /help /watch /watchlist /unwatch /sessions /status
+// Commands (chat): /help /watch /watchlist /unwatch /sessions /status /pending
 // State: <dshHome>/integrations/dsh-im-notify/{config,state}.json
 
 import { basename, join } from 'node:path';
@@ -14,7 +17,7 @@ import { appendFileSync } from 'node:fs';
 import { StateStore, stateDirectory } from './state.mjs';
 import { createGateway } from './gateway.mjs';
 import { WatchEngine, isSystemText } from './watch-engine.mjs';
-import { FeishuRuntime, buildCompletionCard, stripMentions } from './feishu.mjs';
+import { FeishuRuntime, buildCompletionCard, buildPendingCard, stripMentions } from './feishu.mjs';
 import { RouteBack } from './route-back.mjs';
 import { createRegistrationManager, maskAppId } from './registration.mjs';
 import { installSettingsRpc } from './settings-rpc.mjs';
@@ -27,10 +30,10 @@ export const inject = ['connection', 'typertGateway'];
 
 // Keep in sync with package.json version — logged to debug.log for deployment forensics.
 // (smoke-settings.mjs asserts PLUGIN_VERSION === package.json version.)
-export const PLUGIN_VERSION = '0.3.1';
+export const PLUGIN_VERSION = '0.4.1';
 
 const HELP = [
-  'dsh-im-notify · 任务完成通知 + 轻量遥控',
+  'dsh-im-notify · 任务完成通知 + 决断通知 + 轻量遥控',
   '',
   '【通知】',
   '/watch <会话ID或序号> — 关注会话，完成后推送',
@@ -39,6 +42,10 @@ const HELP = [
   '/unwatch <会话ID或序号> — 取消关注',
   '/unwatchall — 一键清空：取消本聊天全部关注并关闭全量推送',
   '/sessions — 列出最近会话（配合 /watch、/use 序号）',
+  '',
+  '【决断通知】会话等待你回答/授权时立即推送，处理后卡片自动更新',
+  '/pending — 查看决断通知开关',
+  '/pending questions|approvals|all on|off — 开关待回答提问 / 待授权审批',
   '',
   '【会话遥控】',
   '/workspaces — 列出工作区',
@@ -117,12 +124,16 @@ export function apply(ctx, config = {}) {
       connection: { ...connection },
       appId: state.configured ? state.config.appId : null,
       registration: registration.snapshot(),
+      notifyQuestions: state.config.notifyQuestions !== false,
+      notifyApprovals: state.config.notifyApprovals !== false,
+      pendingCount: engine ? [...engine.pendingSessions()].reduce((sum, sessionId) => sum + engine.pendingFor(sessionId).length, 0) : 0,
       watches: state.watches.map((watch) => ({
         sessionId: watch.sessionId,
         title: watch.title,
         chatId: watch.chatId,
         addedAt: watch.watchStartedAt,
         running: engine?.isRunning(watch.sessionId) === true,
+        waiting: engine?.pendingFor(watch.sessionId) ?? [],
       })),
     };
   }
@@ -131,6 +142,17 @@ export function apply(ctx, config = {}) {
     switch (method) {
       case 'status':
         return { ok: true, value: await settingsStatus() };
+      case 'config.update': {
+        const applied = state.setOptions({
+          notifyQuestions: payload?.notifyQuestions,
+          notifyApprovals: payload?.notifyApprovals,
+        });
+        if (applied.length === 0) {
+          return { ok: false, error: { code: 'bad-request', message: '没有可更新的选项（支持 notifyQuestions / notifyApprovals 布尔值）。' } };
+        }
+        log(`[dsh-im-notify] options updated: ${applied.join(', ')}`);
+        return { ok: true, value: await settingsStatus() };
+      }
       case 'registration.begin': {
         const value = await registration.begin(payload ?? {});
         return { ok: true, value };
@@ -170,6 +192,21 @@ export function apply(ctx, config = {}) {
   const abort = new AbortController();
   const { signal } = abort;
 
+  // Watch title → session header title → first user label (snapshot fallback
+  // used when neither the watch nor the live stream supplied a title).
+  async function resolveCardTitle(sessionId, title, fallbackTitle) {
+    let cardTitle = title ?? fallbackTitle ?? null;
+    if (!cardTitle) {
+      try {
+        const snap = await gateway.sessionSnapshot(sessionId, 40, signal);
+        cardTitle = (typeof snap.header?.title === 'string' && snap.header.title)
+          || pickSessionLabel(snap.records)
+          || null;
+      } catch { /* keep what we have */ }
+    }
+    return cardTitle;
+  }
+
   // completion push → card + mapping. Rebuilt on every (re)connect so fresh
   // credentials from re-authorization take effect without a Host restart.
   const createFeishu = () => new FeishuRuntime({
@@ -192,25 +229,40 @@ export function apply(ctx, config = {}) {
   engine = new WatchEngine({
     state,
     gateway,
-    deliver: async ({ sessionId, title, summary, fallbackTitle, chatId, replyToMessageId, kind, startedAt, note }) => {
+    // Three payload shapes (see watch-engine.mjs):
+    //   completion: {kind: turn-end reason, summary, startedAt, …}
+    //   pending:    {kind: 'question'|'approval', pending:{…}} → {messageId, title}
+    //   resolved:   {kind: 'resolved', messageId, pending, resolution} → patches the card
+    deliver: async (payload) => {
+      const { sessionId, chatId, replyToMessageId } = payload;
+      if (payload.kind === 'question' || payload.kind === 'approval') {
+        const cardTitle = await resolveCardTitle(sessionId, payload.title, payload.fallbackTitle);
+        const card = buildPendingCard({ ...payload.pending, title: cardTitle, sessionId });
+        const messageId = await feishu.sendCard({ chatId, replyToMessageId, card });
+        if (messageId) state.addMapping(messageId, sessionId, cardTitle);
+        return messageId ? { messageId, title: cardTitle } : null;
+      }
+      if (payload.kind === 'resolved') {
+        if (!payload.messageId) return;
+        const card = buildPendingCard({ ...payload.pending, title: payload.pending.title, sessionId, resolution: payload.resolution });
+        await feishu.patchCard(payload.messageId, card);
+        return;
+      }
+      // completion
       // The engine harvests the final answer from the live event stream (race
-      // free). The snapshot round-trip below is only a fallback for restart
+      // free). The snapshot round-trip is only a fallback for restart
       // compensation, where the stream was not observed.
-      let cardTitle = title ?? fallbackTitle ?? null;
+      const { title, summary, fallbackTitle, kind, startedAt, note } = payload;
+      const cardTitle = await resolveCardTitle(sessionId, title, fallbackTitle);
       let summaryText = summary ?? null;
-      if (!summaryText || !cardTitle) {
+      if (!summaryText) {
         try {
           const snap = await gateway.sessionSnapshot(sessionId, 40, signal);
-          if (!cardTitle) {
-            cardTitle = (typeof snap.header?.title === 'string' && snap.header.title)
-              || pickSessionLabel(snap.records)
-              || null;
-          }
-          if (!summaryText) summaryText = pickLastAssistantSummary(snap.records, 0);
+          summaryText = pickLastAssistantSummary(snap.records, 0);
         } catch { /* keep what we have */ }
       }
       const card = buildCompletionCard({ title: cardTitle, summary: summaryText, sessionId, kind, startedAt, note });
-      const messageId = await feishu.sendCompletionCard({ chatId, replyToMessageId, card });
+      const messageId = await feishu.sendCard({ chatId, replyToMessageId, card });
       if (messageId) state.addMapping(messageId, sessionId, cardTitle);
     },
     log,
@@ -321,6 +373,26 @@ export function apply(ctx, config = {}) {
   }
 
   const shortId = (sessionId) => String(sessionId).replace(/^session-/, '').slice(0, 8);
+  const onOff = (flag) => (flag === false ? '⛔ 关' : '✅ 开');
+
+  // "3 个会话（❓2 🔐1）" or '' when nothing is waiting on the human.
+  function pendingSummary() {
+    if (!engine) return '';
+    let questions = 0;
+    let approvals = 0;
+    let sessions = 0;
+    for (const sessionId of engine.pendingSessions()) {
+      const items = engine.pendingFor(sessionId);
+      if (items.length === 0) continue;
+      sessions += 1;
+      for (const item of items) {
+        if (item.kind === 'approval') approvals += 1;
+        else questions += 1;
+      }
+    }
+    if (sessions === 0) return '';
+    return `${sessions} 个会话（❓${questions} 🔐${approvals}）`;
+  }
 
   async function resolveWatchTarget(chatId, arg) {
     const trimmed = arg.trim();
@@ -504,11 +576,13 @@ export function apply(ctx, config = {}) {
 
         case '/status': {
           const status = feishu.status;
+          const pending = pendingSummary();
           await feishu.replyText(inbound.messageId, [
             'dsh-im-notify 状态',
             `连接：${status.ready ? '✅ 飞书长连接正常' : `⚠️ ${status.lastError ?? '未连接'}`}`,
             `启动：${status.startedAt ?? '-'} · 收消息 ${status.messagesReceived} · 发卡片 ${status.cardsSent}`,
             `关注：${state.watches.length} 个 · 全量推送：${state.watchAll ? '✅ 开' : '关'} · 回程映射：${Object.keys(state.mappings).length} 条`,
+            `决断通知：待回答提问 ${onOff(state.config.notifyQuestions)} · 待授权审批 ${onOff(state.config.notifyApprovals)}${pending ? ` · 当前等待中：${pending}` : ''}`,
             (() => {
               const active = state.getActiveSession(inbound.chatId);
               const ws = state.getWorkspaceChoice(inbound.chatId);
@@ -516,6 +590,36 @@ export function apply(ctx, config = {}) {
                 + `${ws ? ` · 默认工作区：${basename(ws.path)}` : ''}`;
             })(),
           ].join('\n'));
+          return;
+        }
+
+        case '/pending': {
+          const scope = (rest[0] ?? '').toLowerCase();
+          const value = (rest[1] ?? '').toLowerCase();
+          if (!scope) {
+            const pending = pendingSummary();
+            await feishu.replyText(inbound.messageId, [
+              '决断通知开关（会话等待你回答/授权时立即推送）',
+              `待回答提问：${onOff(state.config.notifyQuestions)}`,
+              `待授权审批：${onOff(state.config.notifyApprovals)}`,
+              ...(pending ? [`当前等待中：${pending}`] : []),
+              '用法：/pending questions|approvals|all on|off',
+            ].join('\n'));
+            return;
+          }
+          if (!['questions', 'approvals', 'all'].includes(scope) || !['on', 'off'].includes(value)) {
+            await feishu.replyText(inbound.messageId, '用法：/pending questions|approvals|all on|off');
+            return;
+          }
+          const enabled = value === 'on';
+          const applied = state.setOptions({
+            ...(scope === 'questions' || scope === 'all' ? { notifyQuestions: enabled } : {}),
+            ...(scope === 'approvals' || scope === 'all' ? { notifyApprovals: enabled } : {}),
+          });
+          log(`[dsh-im-notify] /pending ${scope} ${value} by ${inbound.senderOpenId ?? '?'} → ${applied.join(', ') || 'no change'}`);
+          await feishu.replyText(inbound.messageId, scope === 'all'
+            ? `决断通知已${enabled ? '开启' : '关闭'}：待回答提问 ${onOff(state.config.notifyQuestions)} · 待授权审批 ${onOff(state.config.notifyApprovals)}。`
+            : `${scope === 'questions' ? '待回答提问' : '待授权审批'}通知已${enabled ? '开启' : '关闭'}。`);
           return;
         }
 

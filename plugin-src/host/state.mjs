@@ -23,6 +23,9 @@ const DEFAULTS = {
   domain: 'feishu',
   maxWatchesPerChat: 8,
   mappingTtlMs: 24 * 60 * 60 * 1000,
+  // 决断通知：会话被 ask_user_question / 审批阻塞时立即推送（不等 turn/end）
+  notifyQuestions: true,
+  notifyApprovals: true,
 };
 
 async function readJson(file) {
@@ -76,6 +79,8 @@ export class StateStore {
       ...(cordisConfig.maxWatchesPerChat !== undefined
         ? { maxWatchesPerChat: Number(cordisConfig.maxWatchesPerChat) || DEFAULTS.maxWatchesPerChat }
         : {}),
+      ...(typeof cordisConfig.notifyQuestions === 'boolean' ? { notifyQuestions: cordisConfig.notifyQuestions } : {}),
+      ...(typeof cordisConfig.notifyApprovals === 'boolean' ? { notifyApprovals: cordisConfig.notifyApprovals } : {}),
     };
     const state = (await readJson(this.#stateFile)) ?? {};
     this.watches = Array.isArray(state.watches) ? state.watches : [];
@@ -109,6 +114,24 @@ export class StateStore {
   setWatchAll(entry) {
     this.watchAll = entry; // {chatId, replyToMessageId, startedAt} | null
     this.save();
+  }
+
+  /**
+   * Update user-tunable notification options (notifyQuestions / notifyApprovals).
+   * Only known boolean keys are accepted; persisted to config.json.
+   * @returns {string[]} applied keys
+   */
+  setOptions(patch) {
+    const allowed = ['notifyQuestions', 'notifyApprovals'];
+    const applied = [];
+    for (const key of allowed) {
+      if (patch && typeof patch[key] === 'boolean' && this.config[key] !== patch[key]) {
+        this.config[key] = patch[key];
+        applied.push(key);
+      }
+    }
+    if (applied.length > 0) this.save();
+    return applied;
   }
 
   /** Bind a chat to a session: plain text messages are prompted there. */

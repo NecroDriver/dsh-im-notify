@@ -14,12 +14,26 @@ import * as lark from '@larksuiteoapi/node-sdk';
 
 const CONNECT_TIMEOUT_MS = 20_000;
 
+// Card status vocabulary. `kind` is either a turn/end reason kind
+// ('completed' | 'stopped' | ...) or a pending-request kind:
+//   'question' | 'approval'                 — the session is blocked on the human
+//   'question-answered'|'question-error'|'question-closed' — resolution patches
+//   'approval-<outcome>'                    — approval-allowed-once/-rejected/-cancelled/-unavailable
 export function statusEmojiAndTemplate(kind) {
   switch (kind) {
     case 'completed': return { emoji: '✅', template: 'green', label: '任务完成' };
     case 'stopped': return { emoji: '⏹️', template: 'grey', label: '任务已停止' };
     case 'aborted': return { emoji: '⚠️', template: 'orange', label: '任务已中止' };
     case 'cancelled': return { emoji: '🚫', template: 'grey', label: '任务已取消' };
+    case 'question': return { emoji: '❓', template: 'orange', label: '待回答' };
+    case 'approval': return { emoji: '🔐', template: 'red', label: '待授权' };
+    case 'question-answered': return { emoji: '✅', template: 'green', label: '已回答' };
+    case 'question-error': return { emoji: '⚠️', template: 'orange', label: '提问已中止' };
+    case 'question-closed': return { emoji: '⏹️', template: 'grey', label: '回合已结束' };
+    case 'approval-allowed-once': return { emoji: '✅', template: 'green', label: '已允许' };
+    case 'approval-rejected': return { emoji: '🚫', template: 'grey', label: '已拒绝' };
+    case 'approval-cancelled': return { emoji: '⏹️', template: 'grey', label: '已取消' };
+    case 'approval-unavailable': return { emoji: '⚠️', template: 'grey', label: '未处理' };
     default: return { emoji: '🔔', template: 'blue', label: `回合结束（${kind}）` };
   }
 }
@@ -56,6 +70,159 @@ export function buildCompletionCard({ title, sessionId, kind, startedAt, note, s
     elements: [{
       tag: 'plain_text',
       content: '引用回复这条消息，内容将直达对应会话',
+    }],
+  });
+  return {
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: `${emoji} ${label}` },
+      template,
+    },
+    elements,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 决断通知卡片：ask_user_question 提问 / 审批请求，以及它们的处理结果。
+// 卡片内容只依赖 pending 记录，所以处理完成后可以用同一函数重建并 PATCH 原消息。
+// ---------------------------------------------------------------------------
+
+const MAX_QUESTION_CHARS = 400;
+const MAX_OPTION_CHARS = 120;
+const MAX_PENDING_BLOCK_CHARS = 3000;
+
+function clip(text, max) {
+  const value = String(text ?? '');
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function formatClock(ms) {
+  if (!Number.isFinite(ms)) return '--:--';
+  const date = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Question text: a plain string, or an array of {type:'text'} content blocks. null when neither. */
+function questionText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    const text = value
+      .filter((block) => block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text)
+      .join('')
+      .trim();
+    return text || null;
+  }
+  return null;
+}
+
+/** Normalize tool-call `arguments.questions` (snake_case) into display items. */
+export function normalizeQuestions(questions) {
+  if (!Array.isArray(questions)) return [];
+  return questions
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const question = questionText(item.question);
+      if (question === null) return null;
+      return {
+        id: typeof item.id === 'string' ? item.id : '',
+        header: typeof item.header === 'string' ? item.header : '',
+        question,
+        options: Array.isArray(item.options)
+          ? item.options
+            .filter((option) => option && typeof option === 'object' && typeof option.label === 'string')
+            .map((option) => ({ label: option.label, description: typeof option.description === 'string' ? option.description : '' }))
+          : [],
+        multi: item.multi_select === true || item.multiSelect === true,
+      };
+    })
+    .filter(Boolean);
+}
+
+/** Render questions as lark_md: numbered, options as sub-list. */
+export function formatQuestions(questions) {
+  const items = normalizeQuestions(questions);
+  if (items.length === 0) return '（问题内容不可解析，请在 DSH 中查看）';
+  return clip(items.map((item, index) => {
+    const lines = [`${index + 1}. ${item.header ? `**${clip(item.header, 60)}**　` : ''}${clip(item.question, MAX_QUESTION_CHARS)}`];
+    if (item.options.length === 0) {
+      lines.push('　　（自由作答）');
+    } else {
+      item.options.forEach((option, optionIndex) => {
+        lines.push(`　${optionIndex + 1}. **${clip(option.label, MAX_OPTION_CHARS)}**${option.description ? ` — ${clip(option.description, 200)}` : ''}`);
+      });
+      if (item.multi) lines.push('　　（可多选）');
+    }
+    return lines.join('\n');
+  }).join('\n\n'), MAX_PENDING_BLOCK_CHARS);
+}
+
+/** Render ask_user_question answers (`{answers:[{id,selected,custom?}]}`). */
+export function formatQuestionAnswers(answers, questions) {
+  const items = normalizeQuestions(questions);
+  const list = Array.isArray(answers) ? answers : [];
+  const lines = list.map((answer) => {
+    const index = answer && typeof answer.id === 'string' ? items.findIndex((item) => item.id === answer.id) : -1;
+    const picked = answer && Array.isArray(answer.selected) ? answer.selected.filter((s) => typeof s === 'string') : [];
+    const custom = answer && typeof answer.custom === 'string' ? answer.custom.trim() : '';
+    const parts = [];
+    if (picked.length > 0) parts.push(picked.join('、'));
+    if (custom) parts.push(`自由输入：${clip(custom, 500)}`);
+    return `${index >= 0 ? `${index + 1}. ` : ''}${parts.length > 0 ? parts.join('　') : '（跳过）'}`;
+  });
+  if (lines.length === 0) return null;
+  return clip(lines.join('\n'), MAX_PENDING_BLOCK_CHARS);
+}
+
+/**
+ * @param {object} input
+ * @param {'question'|'approval'} input.kind
+ * @param {string|null} input.title session title
+ * @param {string} input.sessionId
+ * @param {number} input.askedAt ms timestamp of the blocking request
+ * @param {object[]} [input.questions] raw tool-call questions (kind=question)
+ * @param {string} [input.toolName] (kind=approval)
+ * @param {string} [input.reason] (kind=approval)
+ * @param {{outcome:string, detail?:string|string[]|null, at?:number}|null} [input.resolution]
+ * @param {string|null} [input.note] e.g. '（重启补发）'
+ */
+export function buildPendingCard({ kind, title, sessionId, askedAt, questions, toolName, reason, resolution, note }) {
+  const statusKind = resolution ? `${kind}-${resolution.outcome}` : kind;
+  const { emoji, template, label } = statusEmojiAndTemplate(statusKind);
+  const md = [
+    `**${title ?? '未命名会话'}**`,
+    `\`${sessionId}\``,
+  ];
+  if (resolution) {
+    const verb = kind === 'approval' ? '处理' : '回答';
+    md.push(`${emoji} ${label} · ${verb}于 ${formatClock(resolution.at)}（${formatClock(askedAt)} 提出）`);
+  } else {
+    md.push(`${emoji} 会话正在等待你的${kind === 'approval' ? '授权' : '回答'} · ${formatClock(askedAt)}${note ? `　${note}` : ''}`);
+  }
+  const elements = [{ tag: 'div', text: { tag: 'lark_md', content: md.join('\n') } }];
+  elements.push({ tag: 'hr' });
+  if (kind === 'approval') {
+    const lines = [`**🔐 授权请求**\n工具：\`${toolName ?? 'unknown'}\``];
+    if (reason) lines.push(clip(reason, MAX_PENDING_BLOCK_CHARS));
+    elements.push({ tag: 'div', text: { tag: 'lark_md', content: lines.join('\n') } });
+  } else {
+    elements.push({ tag: 'div', text: { tag: 'lark_md', content: `**❓ 问题**\n${formatQuestions(questions)}` } });
+  }
+  const detail = resolution?.detail;
+  const detailText = Array.isArray(detail) ? detail.join('\n') : (typeof detail === 'string' ? detail : '');
+  if (detailText) {
+    elements.push({ tag: 'hr' });
+    elements.push({ tag: 'div', text: { tag: 'lark_md', content: `**✅ 回答**\n${clip(detailText, MAX_PENDING_BLOCK_CHARS)}` } });
+  }
+  elements.push({ tag: 'hr' });
+  elements.push({
+    tag: 'note',
+    elements: [{
+      tag: 'plain_text',
+      content: resolution
+        ? '会话已继续；引用回复这条消息可直达会话'
+        : '请在 DSH 中处理；引用回复这条消息可直达会话',
     }],
   });
   return {
@@ -118,6 +285,7 @@ export class FeishuRuntime {
     lastError: null,
     messagesReceived: 0,
     cardsSent: 0,
+    cardsPatched: 0,
   };
 
   constructor({ config, log, onEvent, onReady }) {
@@ -225,8 +393,8 @@ export class FeishuRuntime {
     return sentId;
   }
 
-  /** Send a completion card; prefers a thread reply to the /watch message. */
-  async sendCompletionCard({ chatId, replyToMessageId, card }) {
+  /** Send a card; prefers a thread reply to the /watch message. */
+  async sendCard({ chatId, replyToMessageId, card }) {
     const data = { msg_type: 'interactive', content: JSON.stringify(card) };
     if (replyToMessageId) {
       try {
@@ -236,6 +404,32 @@ export class FeishuRuntime {
       }
     }
     return this.#send({ receive_id: chatId, ...data });
+  }
+
+  /**
+   * Update a card the bot already sent (used to flip a 待回答/待授权 card into
+   * its resolved state instead of spamming a second message).
+   * @returns {Promise<boolean>} true when the patch was accepted
+   */
+  async patchCard(messageId, card) {
+    if (!this.#client) throw new Error('Feishu client not started');
+    if (!messageId) return false;
+    try {
+      const response = await this.#client.im.message.patch({
+        path: { message_id: messageId },
+        data: { content: JSON.stringify(card) },
+      });
+      const code = response?.code;
+      if (typeof code === 'number' && code !== 0) {
+        this.#log(`[dsh-im-notify] card patch rejected: ${code} ${response?.msg ?? ''}`, 'warn');
+        return false;
+      }
+      this.#status.cardsPatched = (this.#status.cardsPatched ?? 0) + 1;
+      return true;
+    } catch (error) {
+      this.#log(`[dsh-im-notify] card patch failed: ${error?.message ?? error}`, 'warn');
+      return false;
+    }
   }
 
   async replyText(messageId, text) {

@@ -1,6 +1,6 @@
 # dsh-im-notify
 
-飞书专用的 **DeepSeek Harness 任务完成通知器**。关注（watch）任意 DSH 会话，任务回合结束时飞书收到推送卡片；**引用推送消息直接回复**，内容直达对应会话——多会话并行开发时，人离开电脑也能及时推进下一阶段。
+飞书专用的 **DeepSeek Harness 任务完成通知器**。关注（watch）任意 DSH 会话，任务回合结束时飞书收到推送卡片；**引用推送消息直接回复**，内容直达对应会话——多会话并行开发时，人离开电脑也能及时推进下一阶段。会话**等待你回答 / 授权时立即推送**（决断通知），不再因为一个确认框挂 40 分钟。
 
 与 `@xmanrui/dsh-im` 完全独立、互不干扰（可共存：日常聊天用 dsh-im，任务通知用本插件）。
 
@@ -9,10 +9,13 @@
 - `/watch <会话ID前缀 或 /sessions 序号>` — 关注会话，完成后推送卡片（作为对 /watch 消息的回复）
 - `/sessions` — 列出最近 15 个会话
 - `/watchlist` / `/unwatch` — 管理关注
-- `/status` — 插件状态
-- **GUI 设置面板**：DSH 设置 → 「IM 通知」— 未接入时扫码一键接入；已接入时查看连接状态、管理全部关注（含 Web 侧移除/清空）
+- `/status` — 插件状态（含决断通知开关与当前等待中的会话数）
+- `/pending` — 查看 / 开关决断通知（`/pending questions|approvals|all on|off`）
+- **GUI 设置面板**：DSH 设置 → 「IM 通知」— 未接入时扫码一键接入；已接入时查看连接状态、管理全部关注（含 Web 侧移除/清空）、开关决断通知
 - **引用回程**：引用任意推送卡片直接回复 → 空闲会话用 `queue`（恢复其 Agent 继续），运行中会话用 `steer`（注入为补充指令），并回执确认
-- 重启补偿：插件/Host 重启后，按 seq 游标补发漏掉的完成事件（最多最近 3 条）
+- 重启补偿：插件/Host 重启后，按 seq 游标补发漏掉的完成事件（最多最近 3 条），并补发仍在等待回答/授权的决断卡片
+- **决断通知（v0.4.0）**：会话弹出 `ask_user_question` 提问框或等待工具授权时，**立刻**推送 ❓ 待回答 / 🔐 待授权 卡片（含问题与选项、工具名与原因）；你回答 / 处理后，同一张卡片自动更新为 ✅ 已回答（附你选的选项）/ 已允许 / 已拒绝；回合结束仍无回答则更新为 ⏹️ 回合已结束。只观察 `session/event` 流，不拦截 `user-questions/request` / `approval/request`，对回答链路零侵入。
+  - v0.4.1 修复：Host 广播/落盘的 `tool/call.data.arguments` 是模型原始 JSON **字符串**而非对象，此前所有 ❓ 待回答卡片都显示「问题内容不可解析」。现在两种编码都解析（`parseToolArguments`），解析不出问题时仍推卡片并在 debug.log 打一条 `yielded no questions` 警告便于排查。
 
 ## 前置：飞书应用接入（三种方式）
 
@@ -94,8 +97,10 @@ npm run dev:link     # junction 进 profile node_modules + 注册 dsh.profile.bu
 | `ownerOpenIds` | `[]` | 允许执行命令的管理员；空数组 = 不限制（引用回程不受限，推送到的聊天天然可回） |
 | `maxWatchesPerChat` | `8` | 每个聊天的关注上限（超出淘汰最旧） |
 | `mappingTtlMs` | `86400000` | 推送消息 → 会话映射的有效期（引用回程窗口） |
+| `notifyQuestions` | `true` | 决断通知：`ask_user_question` 提问立即推送 ❓ 待回答（`/pending questions off` 或 GUI 关闭） |
+| `notifyApprovals` | `true` | 决断通知：工具审批请求立即推送 🔐 待授权（`/pending approvals off` 或 GUI 关闭） |
 
-也可把 `appId`/`appSecret`/`ownerOpenIds` 写进 `cordis.patch.yml` 的 `config:` 块（优先级更高）。
+也可把 `appId`/`appSecret`/`ownerOpenIds`/`notifyQuestions`/`notifyApprovals` 写进 `cordis.patch.yml` 的 `config:` 块（优先级更高）。
 
 ## 状态
 
@@ -104,17 +109,20 @@ npm run dev:link     # junction 进 profile node_modules + 注册 dsh.profile.bu
 ## 开发
 
 ```bash
-npm run build                 # esbuild bundle → lib/index.js
+npm run build                 # esbuild bundle → lib/index.js + lib/client.js
 node scripts/dev-link.mjs     # 链接进 profile（DSH_PROFILE_DIR 可覆盖）
+npm run smoke:settings        # 设置面板 RPC 冒烟（无需 DSH/网络）
+npm run smoke:pending         # 决断通知生命周期冒烟（提问→回答/关闭，审批→决定，重启补偿）
+node scripts/probe-session-ask.mjs <session.v4.jsonl.zstd>  # 真实会话记录里 ask_user_question 的 tool/call 长什么样（arguments 类型/内容）
 ```
 
 改 `plugin-src/host/*` → build → 重启/切换插件生效。代码结构：
 
 | 文件 | 职责 |
 |---|---|
-| `index.mjs` | 插件入口：命令路由 + 装配 |
-| `feishu.mjs` | 飞书 SDK 长连接、卡片构建、入站归一化 |
-| `watch-engine.mjs` | `session/event` 全局订阅 → `turn/end` 推送 + 重启补偿 |
+| `index.mjs` | 插件入口：命令路由 + 装配 + 设置 RPC |
+| `feishu.mjs` | 飞书 SDK 长连接、卡片构建（完成卡 + 决断卡）、卡片 PATCH、入站归一化 |
+| `watch-engine.mjs` | `session/event` 全局订阅 → `turn/end` 推送 + 决断通知（`tool/call`/`approval/asked` → 待处理卡，`tool/result`/`approval/decided` → PATCH）+ 重启补偿；`parseToolArguments` 兼容字符串/对象两种 `arguments` 编码 |
 | `route-back.mjs` | 引用命中 → `session.prompt` 直达会话 + 回执 |
 | `gateway.mjs` | Host gateway 封装（follow/prompt，owner peer） |
 | `state.mjs` | 配置 + 持久化（防抖原子写） |
@@ -122,7 +130,7 @@ node scripts/dev-link.mjs     # 链接进 profile（DSH_PROFILE_DIR 可覆盖）
 ## 路线图（M3+）
 
 - 完成卡片按钮直达（`card.action.trigger` 已订阅面预留）
-- 审批/待答问题转发飞书（`approval/request` / `user-questions/request` 全局拦截，dsh-im 同款原语）
+- 决断卡片上直接点选选项 / 允许-拒绝（需要桥接 `user-questions/request` / `approval/request` waterfall 回答；当前仅观察，不拦截）
 - 推送正文节选（最后一条 assistant 回答）
 - 多语言（lark 域文案）
 

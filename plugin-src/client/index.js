@@ -245,6 +245,24 @@ function ConfiguredView({ call, status, setStatus, onCredentialsFlow }) {
         h('span', null, `关注 ${status.watchCount} 个会话 · 回程映射 ${status.mappingCount} 条`))),
     h('div', { className: 'din-card' },
       h('div', { className: 'din-row' },
+        h('p', { className: 'din-cardTitle', style: { margin: 0, flex: 1 } }, '决断通知'),
+        status.pendingCount > 0 ? h('span', { className: 'din-badge din-badgeRun' }, `⏸️ ${status.pendingCount} 个等待中`) : null),
+      h('p', { className: 'din-muted' }, '会话弹出提问（ask_user_question）或等待工具授权时会立即推送卡片，不等任务结束；回答/处理后卡片自动更新为结果。'),
+      h('div', { className: 'din-row' },
+        h('button', {
+          type: 'button',
+          className: status.notifyQuestions !== false ? 'din-btn din-btnPrimary' : 'din-btn',
+          disabled: busyKey === 'opt:questions',
+          onClick: () => run('opt:questions', 'config.update', { notifyQuestions: status.notifyQuestions === false }),
+        }, `❓ 待回答提问：${status.notifyQuestions !== false ? '开' : '关'}`),
+        h('button', {
+          type: 'button',
+          className: status.notifyApprovals !== false ? 'din-btn din-btnPrimary' : 'din-btn',
+          disabled: busyKey === 'opt:approvals',
+          onClick: () => run('opt:approvals', 'config.update', { notifyApprovals: status.notifyApprovals === false }),
+        }, `🔐 待授权审批：${status.notifyApprovals !== false ? '开' : '关'}`))),
+    h('div', { className: 'din-card' },
+      h('div', { className: 'din-row' },
         h('p', { className: 'din-cardTitle', style: { margin: 0, flex: 1 } }, '关注的会话'),
         status.watchCount > 0
           ? h('button', {
@@ -259,7 +277,10 @@ function ConfiguredView({ call, status, setStatus, onCredentialsFlow }) {
               h('span', { className: 'din-itemTitle' }, watch.title ?? '（无标题会话）'),
               h('span', { className: 'din-muted din-code' },
                 `${watch.sessionId.slice(0, 10)}… · 添加于 ${fmtDate(watch.addedAt)}`)),
-            watch.running ? h('span', { className: 'din-badge din-badgeRun' }, '🏃 运行中') : null,
+            watch.waiting?.length > 0
+              ? h('span', { className: 'din-badge din-badgeRun' },
+                watch.waiting.some((item) => item.kind === 'approval') ? '🔐 等待授权' : '❓ 等待回答')
+              : watch.running ? h('span', { className: 'din-badge din-badgeRun' }, '🏃 运行中') : null,
             h('button', {
               type: 'button', className: 'din-btn',
               disabled: busyKey === `rm:${watch.sessionId}`,
